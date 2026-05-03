@@ -372,6 +372,7 @@ function calcHFTSL({cs, dir, entry, atr, spread, hourGMT, balance, inst="XAUUSD"
 
 // ── HGEv5 KILL MODE STATE (module-level, reset on new day) ─────────
 let _hgeKillMode   = "BASE";     // "BASE" | "KILL" | "KILL_MAX"
+let _btCandleTs    = 0;          // backtest candle timestamp (set by replayStep each bar)
 let _hgeDayPnL     = 0;          // day's P&L fraction vs dayStart
 let _hgeWinStreak  = 0;          // consecutive wins
 let _hgePeakBal    = 0;          // rolling equity peak for guard
@@ -417,8 +418,11 @@ function hgePrecisionGate({cs, dir, entry, atr, mktState}){
   //   - Any entry on first candle after a pullback
   // New: only block if price is CLEARLY moving against the trade direction
   // (more than 0.25×ATR adverse move from prevClose)
+  // Direction rejection gate: skip in backtest — entry is candle close, not tick,
+  // so a BUY entry after a down candle would always fail this check even on valid setups
+  const isBT = typeof _btCandleTs !== 'undefined' && _btCandleTs > 0;
   const prevClose=cs[cs.length-2]?.close;
-  if(prevClose && atr>0){
+  if(!isBT && prevClose && atr>0){
     if(dir==="BUY"  && entry < prevClose - atr*0.25) return {allow:false, reason:"no_bull_rejection"};
     if(dir==="SELL" && entry > prevClose + atr*0.25) return {allow:false, reason:"no_bear_rejection"};
   }
@@ -427,9 +431,10 @@ function hgePrecisionGate({cs, dir, entry, atr, mktState}){
 }
 
 // ── HGEv5 KILL MODE UPDATER — call on every candle close ───────────
-function hgeUpdateKillMode({balance, dayStartBal, lastTrades, hour, mktState}){
-  // Day reset
-  const todayUTC=new Date().getUTCDate();
+function hgeUpdateKillMode({balance, dayStartBal, lastTrades, hour, mktState, candleTs}){
+  // Day reset — use candle timestamp in backtest, wall clock in live
+  const dateRef = candleTs ? new Date(candleTs) : new Date();
+  const todayUTC=dateRef.getUTCDate();
   if(_hgeLastReset!==todayUTC){
     _hgeLastReset=todayUTC;
     _hgeDayPnL=0;
@@ -490,7 +495,7 @@ function calcHFTLots({balance, dayStartBal, strength, slD, score, inst="XAUUSD",
   let hmrActive = false;
   if(hourGMT!=null){
     if(hourGMT>=23.5 || hourGMT<0.1) hmrActive = true;
-    const dayUTC = new Date().getUTCDay();
+    const dayUTC = (typeof _btCandleTs !== "undefined" && _btCandleTs) ? new Date(_btCandleTs).getUTCDay() : new Date().getUTCDay();
     if(dayUTC===5 && hourGMT>=20) hmrActive = true;
     if(dayUTC===0 && hourGMT<1.0) hmrActive = true;
   }
@@ -738,7 +743,7 @@ function hgeFilter({atrNow, atrAvg, voteStrength, mktState, balance, equityPeak,
   // 6. Update Kill Mode tier
   const killMode=hgeUpdateKillMode({
     balance, dayStartBal:dayStartBal||balance,
-    lastTrades:lastTrades||[], hour:hourGMT||12, mktState
+    lastTrades:lastTrades||[], hour:hourGMT||12, mktState, candleTs:_btCandleTs||null
   });
 
   // 7. Daily lock-in (100% day gain)
@@ -1353,10 +1358,11 @@ function s_Wyckoff(cs,atr){
 // ══════════════════════════════════════════════════════════════════
 
 // isFakeBO — returns true if a breakout at `level` in direction `dir` was recently faked out
-function isFakeBO(fakeLog, level, dir){
+function isFakeBO(fakeLog, level, dir, nowTs){
   if(!fakeLog||!fakeLog.length)return false;
   const tol=2.0; // $2 tolerance for XAU
-  return fakeLog.some(f=>f.dir===dir&&Math.abs(f.level-level)<tol&&Date.now()-f.t<18*60*1000);
+  const ref=nowTs||Date.now();
+  return fakeLog.some(f=>f.dir===dir&&Math.abs(f.level-level)<tol&&ref-f.t<18*60*1000);
 }
 
 // getMTFBias — returns +1 (bullish), -1 (bearish), or 0 (neutral) based on H1 trend
@@ -1525,8 +1531,11 @@ function decayWeights(){
 //  {title, date, impact, forecast, actual, dir}
 //  FF Calendar date field: "MM-DD-YYYY" or "YYYY-MM-DD" + optional time
 // ══════════════════════════════════════════════════════════════════
-function isNewsBlackout(newsArr){
+function isNewsBlackout(newsArr, candleTs){
   if(!newsArr||!newsArr.length)return false;
+  // In backtest (candleTs is a past timestamp): skip live news filter entirely.
+  // Live news feed reflects THIS week, not historical backtest periods.
+  if(candleTs && candleTs < Date.now()-300000) return false;
   const now=Date.now();
   for(const ev of newsArr){
     if(!ev||!ev.date)continue;
@@ -1559,12 +1568,12 @@ function isNewsBlackout(newsArr){
   return false;
 }
 
-function masterSignal({cs,hour,kL,spread,orb,news,newsArr,fakeLog,minConf,tfCandles,inst,mktState}){
+function masterSignal({cs,hour,kL,spread,orb,news,newsArr,fakeLog,minConf,tfCandles,inst,mktState,candleTs}){
   const _inst=inst||_currentInst||"XAUUSD";
   const spreadLimit=SPREAD_LIMITS[_inst]??MAX_SPREAD;
   if(!cs||cs.length<5)return null;
   if(spread>spreadLimit*3)return null;
-  if(isNewsBlackout(newsArr||[]))return null;
+  if(isNewsBlackout(newsArr||[], candleTs))return null;
   const c=cs[cs.length-1];
   const atr=calcATR(cs);
   const atrPct=(atr/Math.max(c.close,1))*100;
@@ -2600,6 +2609,7 @@ function App(){
   const rLastTradeTs=useRef(0); // 0 = no cooldown on fresh start (Date.now() was blocking trades for 5min at boot)
   const rBtIdx=useRef(0);
   const rBtRunning=useRef(false);
+  const rLastDayRoll=useRef(""); // tracks last day-rolled date to prevent duplicate resets
   // ── PYRAMID TRACKING ──────────────────────────────────────────────
   const rPyramidLevel=useRef(0);   // how many add-ons opened on current trade
   const rLastAddPrice=useRef(0);   // price at which last pyramid add was made
@@ -2695,8 +2705,8 @@ function App(){
     rLastTradeTs.current=0;rLockedProfits.current=0;// 0 = no cooldown on fresh start
     rPyramidLevel.current=0;rLastAddPrice.current=0;
     rStratTable.current={};rEquityPeak.current=nb;
-    if(!keepCandles){rCandles.current=[];rCandles.current._lastDayRollDate="";}
-    else if(!rCandles.current._lastDayRollDate){rCandles.current._lastDayRollDate="";}
+    rLastDayRoll.current="";
+    if(!keepCandles){rCandles.current=[];}
     setBalance(nb);setTrade(null);setTrade2(null);setLog([]);setStats({w:0,l:0,pnl:0,tp3:0,total:0});
     setOrbRange(null);setDayTrades(0);setKLevels({pdh:null,pdl:null,asianH:null,asianL:null});
     setPhase("STANDBY");setPeakBal(nb);setDayStartBal(nb);setHourStats({});setActiveNews(null);
@@ -2728,10 +2738,10 @@ function App(){
 
     // Day roll — use UTC date string to prevent duplicate resets on same day at TURBO speed
     const candleDateStr=candle.ts?new Date(candle.ts).toISOString().slice(0,10):"";
-    const isNewDay=candleDateStr&&candleDateStr!==rCandles.current._lastDayRollDate&&
+    const isNewDay=candleDateStr&&candleDateStr!==rLastDayRoll.current&&
       new Date(candle.ts).getUTCHours()===0&&new Date(candle.ts).getUTCMinutes()<2;
     if(isNewDay){
-      rCandles.current._lastDayRollDate=candleDateStr;
+      rLastDayRoll.current=candleDateStr;
       rDayStart.current=rBalance.current;rDayTrades.current=0;setDayTrades(0);
       rOrbSet.current=false;rOrb.current=null;setOrbRange(null);
       const l24=newC.slice(-1440);
@@ -2754,9 +2764,10 @@ function App(){
     // Fakeout detection
     if(newC.length>=9){
       const pv6H=Math.max(...newC.slice(-8,-1).map(x=>x.high)),pv6L=Math.min(...newC.slice(-8,-1).map(x=>x.low));
-      if(candle.high>pv6H&&candle.close<pv6H-(candle.high-pv6H)*0.28)rFakeLog.current.push({level:pv6H,dir:"BUY",t:Date.now()});
-      if(candle.low<pv6L&&candle.close>pv6L+(pv6L-candle.low)*0.28)rFakeLog.current.push({level:pv6L,dir:"SELL",t:Date.now()});
-      rFakeLog.current=rFakeLog.current.filter(f=>Date.now()-f.t<18*60*1000);
+      const fakeTs=candle.ts||Date.now();
+      if(candle.high>pv6H&&candle.close<pv6H-(candle.high-pv6H)*0.28)rFakeLog.current.push({level:pv6H,dir:"BUY",t:fakeTs});
+      if(candle.low<pv6L&&candle.close>pv6L+(pv6L-candle.low)*0.28)rFakeLog.current.push({level:pv6L,dir:"SELL",t:fakeTs});
+      rFakeLog.current=rFakeLog.current.filter(f=>fakeTs-f.t<18*60*1000);
     }
 
     // Manage open trade
@@ -3035,7 +3046,7 @@ function App(){
     if(rTrade.current)return;// don't signal if pos1 still open
 
     if(dayLossHit){setPhase("STANDBY");setStatus("🛑 Daily loss limit — standing down");return;}
-    if(isNewsBlackout(rNews.current)){setPhase("STANDBY");setStatus("📰 News blackout");return;}
+    if(isNewsBlackout(rNews.current,candle.ts)){setPhase("STANDBY");setStatus("📰 News blackout");return;}
 
     // ── MARKET STATE DETECTION ─────────────────────────────────────
     const mState=detectMarketState(newC);
@@ -3072,7 +3083,9 @@ function App(){
     const sessKey=inLondon?"london":inNY?"ny":inTokyo?"tokyo":null;
     const sessStart=sessKey?rSessBalAtOpen.current[sessKey]:null;
     const sessLossPct=sessStart?(sessStart-rBalance.current)/Math.max(sessStart,0.01):0;
-    if(sessStart&&sessLossPct>=0.10){
+    // Session cap: 20% in backtest (10% too tight for XAU), 10% in live
+    const sessCapPct = rMode.current==="backtest" ? 0.20 : 0.10;
+    if(sessStart&&sessLossPct>=sessCapPct){
       setPhase("STANDBY");
       setStatus(`🛑 Session cap: ${Math.round(sessLossPct*100)}% loss in ${(sessKey||"").toUpperCase()} · pausing until next session opens`);
       if(rMode.current!=="forward")setCandles([...newC]);
@@ -3085,7 +3098,7 @@ function App(){
       cs:newC,hour,kL:rKLevels.current,spread,orb:rOrb.current,
       news:rActiveNews.current,newsArr:rNews.current,fakeLog:rFakeLog.current,
       minConf:rMinConf.current,tfCandles:rTfCandles.current,inst:rInstrument.current,
-      mktState:rMktState.current,
+      mktState:rMktState.current,candleTs:candle.ts,
     });
 
     if(sig){
@@ -3103,7 +3116,7 @@ function App(){
       }
 
       // ── ATR REGIME CHECK (HGE) ────────────────────────────────────
-      const voteTotal=sig.buyVotes+sig.sellVotes||1;
+      const voteTotal=Math.max(sig.buyVotes+sig.sellVotes, 1);
       const voteMajority=(sig.dir==="BUY"?sig.buyVotes:sig.sellVotes)/voteTotal;
       const hge=hgeFilter({
         atrNow:atr, atrAvg:avgATR, voteStrength:voteMajority,
@@ -3317,7 +3330,7 @@ function App(){
 
       // Pre-fill rCandles with the warmup window so processCandle has context from candle #51
       rCandles.current=useData.slice(0,50);
-      rCandles.current._lastDayRollDate=""; // init day-roll dedup tracker
+      rLastDayRoll.current=""; // init day-roll dedup tracker
       setCandles(useData.slice(0,50));
 
       // Ensure rRunning is false until user presses Play (replayStep sets it true per-candle)
@@ -3373,6 +3386,7 @@ function App(){
       (hourDec>=0&&hourDec<5)?0.45:                               // Asian — wider
       0.30;                                                        // off-hours
     rSpread.current=spread;setLiveSpread(spread);
+    _btCandleTs=candle.ts||0; // expose candle time to HGE globals for backtest
     rRunning.current=true; // processCandle guards need this true in backtest mode
     processCandle(candle,spread);
     const newIdx=idx+1;
